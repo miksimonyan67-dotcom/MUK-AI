@@ -293,21 +293,29 @@ if st.session_state.user_name.lower() == ADMIN_USERNAME.lower():
         c.execute("SELECT COUNT(*) FROM login_logs")
         total_logins = c.fetchone()[0]
         
-        c.execute("SELECT username, login_time FROM login_logs ORDER BY id DESC LIMIT 10")
-        recent_logins = c.fetchall()
+        c.execute('''
+            SELECT u.username, u.email, COUNT(l.id) as login_count, MAX(l.login_time) as last_seen
+            FROM users u
+            LEFT JOIN login_logs l ON u.username = l.username
+            GROUP BY u.username, u.email
+            ORDER BY last_seen DESC
+        ''')
+        all_users = c.fetchall()
         conn.close()
         
         st.sidebar.metric("Total Registered Accounts", total_accounts)
         st.sidebar.metric("Total Logins", total_logins)
         
-        with st.sidebar.expander("Recent Logins"):
-            if recent_logins:
-                for u_name, l_time in recent_logins:
-                    st.caption(f"👤 **{u_name}** — {l_time}")
+        with st.sidebar.expander("👥 All Registered Users"):
+            if all_users:
+                for u_name, u_email, l_count, last_seen in all_users:
+                    st.markdown(f"**{u_name}** (`{u_email}`)")
+                    st.caption(f"Logins: {l_count} | Last active: {last_seen or 'Never'}")
+                    st.markdown("---")
             else:
-                st.caption("No logins recorded yet.")
-    except Exception:
-        st.sidebar.caption("Analytics loading...")
+                st.caption("No users registered yet.")
+    except Exception as e:
+        st.sidebar.caption(f"Analytics error: {e}")
 
 st.sidebar.markdown("---")
 st.sidebar.subheader("👤 User Avatar Style")
@@ -422,7 +430,7 @@ def safe_generate(client_obj, contents):
                 elif "503" in err_str or "UNAVAILABLE" in err_str.upper():
                     time.sleep(2)
                     continue
-                break # If it's another error, skip to next model
+                break
     raise last_error
 
 def safe_generate_stream(client_obj, contents):
