@@ -6,7 +6,6 @@ from io import BytesIO
 from datetime import datetime
 import os
 import streamlit as st
-import streamlit.components.v1 as components
 from PIL import Image
 from google import genai
 from google.genai import types
@@ -21,8 +20,9 @@ from pptx import Presentation
 import matplotlib.pyplot as plt
 import numpy as np
 
-# Set your exact Muk AI username here to view the private Creator Analytics panel
+# Admin credentials for full Creator Analytics access
 ADMIN_USERNAME = "Mikayel"
+ADMIN_EMAIL = "mukai.support@gmail.com"
 
 st.set_page_config(
     page_title="Muk AI - Ultimate AI Assistant by Simonyan Mikayel",
@@ -31,25 +31,43 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
+
+def get_db_connection():
+    return sqlite3.connect("muk_ai_secure.db", check_same_thread=False)
+
+
 # --- 1. DATABASE SETUP (USERS, PERSISTENT HISTORY & LOGIN ANALYTICS) ---
 def init_db():
-    conn = sqlite3.connect("muk_ai_secure.db")
+    conn = get_db_connection()
     c = conn.cursor()
     c.execute('''
         CREATE TABLE IF NOT EXISTS users (
             username TEXT PRIMARY KEY,
             email TEXT UNIQUE,
             password_hash BLOB,
-            app_passcode TEXT
+            app_passcode TEXT,
+            created_at TEXT
         )
     ''')
+    # Safely add created_at column if upgrading from an older table
+    c.execute("PRAGMA table_info(users)")
+    user_cols = [col[1] for col in c.fetchall()]
+    if "created_at" not in user_cols:
+        c.execute("ALTER TABLE users ADD COLUMN created_at TEXT")
+
     c.execute('''
         CREATE TABLE IF NOT EXISTS history (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             username TEXT,
-            history_item TEXT
+            history_item TEXT,
+            created_at TEXT
         )
     ''')
+    c.execute("PRAGMA table_info(history)")
+    hist_cols = [col[1] for col in c.fetchall()]
+    if "created_at" not in hist_cols:
+        c.execute("ALTER TABLE history ADD COLUMN created_at TEXT")
+
     c.execute('''
         CREATE TABLE IF NOT EXISTS login_logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -60,34 +78,45 @@ def init_db():
     conn.commit()
     conn.close()
 
+
 init_db()
 
+
 def log_user_login(username):
-    conn = sqlite3.connect("muk_ai_secure.db")
+    conn = get_db_connection()
     c = conn.cursor()
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     c.execute("INSERT INTO login_logs (username, login_time) VALUES (?, ?)", (username, now))
     conn.commit()
     conn.close()
 
+
 def create_user(username, email, password, passcode):
-    conn = sqlite3.connect("muk_ai_secure.db")
+    conn = get_db_connection()
     c = conn.cursor()
-    
-    c.execute("SELECT username FROM users WHERE username=?", (username.strip(),))
+
+    clean_user = username.strip()
+    clean_email = email.strip().lower()
+    clean_passcode = passcode.strip()
+
+    c.execute("SELECT username FROM users WHERE LOWER(username)=LOWER(?)", (clean_user,))
     if c.fetchone():
         conn.close()
         return False, "This username is already used. Please choose another."
-        
-    c.execute("SELECT email FROM users WHERE email=?", (email.strip().lower(),))
+
+    c.execute("SELECT email FROM users WHERE LOWER(email)=?", (clean_email,))
     if c.fetchone():
         conn.close()
         return False, "This email is already used. Please use another."
-        
+
     salt = bcrypt.gensalt()
-    pw_hash = bcrypt.hashpw(password.encode('utf-8'), salt)
+    pw_hash = bcrypt.hashpw(password.encode("utf-8"), salt)
+    created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     try:
-        c.execute("INSERT INTO users VALUES (?, ?, ?, ?)", (username.strip(), email.strip().lower(), pw_hash, passcode.strip()))
+        c.execute(
+            "INSERT INTO users (username, email, password_hash, app_passcode, created_at) VALUES (?, ?, ?, ?, ?)",
+            (clean_user, clean_email, pw_hash, clean_passcode, created_at),
+        )
         conn.commit()
         conn.close()
         return True, "Account created successfully! Please log in."
@@ -95,38 +124,51 @@ def create_user(username, email, password, passcode):
         conn.close()
         return False, f"Registration error: {e}"
 
+
 def verify_user(username_or_email, password):
-    conn = sqlite3.connect("muk_ai_secure.db")
+    conn = get_db_connection()
     c = conn.cursor()
-    c.execute("SELECT username, password_hash, app_passcode FROM users WHERE username=? OR email=?", (username_or_email.strip(), username_or_email.strip().lower()))
+    ident = username_or_email.strip()
+    c.execute(
+        "SELECT username, password_hash, app_passcode, email FROM users WHERE LOWER(username)=LOWER(?) OR LOWER(email)=LOWER(?)",
+        (ident, ident),
+    )
     user = c.fetchone()
     conn.close()
-    
-    if user and bcrypt.checkpw(password.encode('utf-8'), user[1]):
-        return True, user[0], user[2]
-    return False, None, None
+
+    if user and bcrypt.checkpw(password.encode("utf-8"), user[1]):
+        return True, user[0], user[2], user[3]
+    return False, None, None, None
+
 
 def load_user_history(username):
-    conn = sqlite3.connect("muk_ai_secure.db")
+    conn = get_db_connection()
     c = conn.cursor()
-    c.execute("SELECT history_item FROM history WHERE username=?", (username,))
+    c.execute("SELECT history_item FROM history WHERE username=? ORDER BY id ASC", (username,))
     rows = c.fetchall()
     conn.close()
     return [row[0] for row in rows]
 
+
 def save_user_history_item(username, item):
-    conn = sqlite3.connect("muk_ai_secure.db")
+    conn = get_db_connection()
     c = conn.cursor()
-    c.execute("INSERT INTO history (username, history_item) VALUES (?, ?)", (username, item))
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    c.execute(
+        "INSERT INTO history (username, history_item, created_at) VALUES (?, ?, ?)",
+        (username, item, now),
+    )
     conn.commit()
     conn.close()
 
+
 def clear_user_history_db(username):
-    conn = sqlite3.connect("muk_ai_secure.db")
+    conn = get_db_connection()
     c = conn.cursor()
     c.execute("DELETE FROM history WHERE username=?", (username,))
     conn.commit()
     conn.close()
+
 
 # --- 2. CLEAN NORMAL UI STYLING & STANDARD SIDEBAR CONTROLS ---
 clean_style = """
@@ -164,6 +206,8 @@ if "logged_in" not in st.session_state:
     st.session_state.logged_in = False
 if "user_name" not in st.session_state:
     st.session_state.user_name = ""
+if "user_email" not in st.session_state:
+    st.session_state.user_email = ""
 if "passcode_verified" not in st.session_state:
     st.session_state.passcode_verified = False
 
@@ -175,9 +219,9 @@ if "user" in query_params and query_params["user"]:
 if not st.session_state.logged_in:
     st.title("🖱️ Welcome to Muk AI")
     st.markdown("### Secure Sign In & Account Registration")
-    
+
     tab_login, tab_signup = st.tabs(["🔑 Log In", "📝 Sign Up"])
-    
+
     with tab_login:
         with st.form("login_form"):
             login_input = st.text_input("Username or Email")
@@ -187,17 +231,18 @@ if not st.session_state.logged_in:
                 if not login_input.strip() or not login_password.strip():
                     st.warning("⚠️ Please fill in all fields.")
                 else:
-                    success, username, passcode = verify_user(login_input.strip(), login_password.strip())
+                    success, username, passcode, email_val = verify_user(login_input.strip(), login_password.strip())
                     if success:
                         log_user_login(username)
                         st.session_state.user_name = username
+                        st.session_state.user_email = email_val or ""
                         st.session_state.logged_in = True
                         st.session_state.saved_passcode = passcode
                         st.session_state.passcode_verified = False
                         st.rerun()
                     else:
                         st.error("❌ Invalid username/email or password.")
-                        
+
     with tab_signup:
         with st.form("signup_form"):
             new_username = st.text_input("Choose a Username")
@@ -223,16 +268,18 @@ if not st.session_state.logged_in:
 
 # --- 4. PASSCODE LOCK SCREEN ---
 if not st.session_state.get("passcode_verified", False):
-    conn = sqlite3.connect("muk_ai_secure.db")
+    conn = get_db_connection()
     c = conn.cursor()
-    c.execute("SELECT app_passcode FROM users WHERE username=?", (st.session_state.user_name,))
+    c.execute("SELECT app_passcode, email FROM users WHERE username=?", (st.session_state.user_name,))
     row = c.fetchone()
     conn.close()
     correct_passcode = row[0] if row else ""
+    if row and row[1]:
+        st.session_state.user_email = row[1]
 
     st.title(f"🔒 App Locked for {st.session_state.user_name}")
     st.markdown("### Enter your secure App Passcode / PIN to unlock your history and session:")
-    
+
     with st.form("passcode_form"):
         entered_passcode = st.text_input("Enter Passcode / PIN", type="password", max_chars=6)
         unlock_btn = st.form_submit_button("Unlock App")
@@ -242,10 +289,11 @@ if not st.session_state.get("passcode_verified", False):
                 st.rerun()
             else:
                 st.error("❌ Incorrect passcode. Try again.")
-                
+
     if st.button("🚪 Log Out"):
         st.session_state.logged_in = False
         st.session_state.user_name = ""
+        st.session_state.user_email = ""
         st.session_state.passcode_verified = False
         st.rerun()
     st.stop()
@@ -276,44 +324,108 @@ if st.sidebar.button("🔒 Lock App"):
 if st.sidebar.button("🚪 Log Out"):
     st.session_state.logged_in = False
     st.session_state.user_name = ""
+    st.session_state.user_email = ""
     st.session_state.passcode_verified = False
     st.rerun()
 
-# --- PRIVATE CREATOR ANALYTICS PANEL (ONLY VISIBLE TO ADMIN) ---
-if st.session_state.user_name.lower() == ADMIN_USERNAME.lower():
+# --- FULL CREATOR ANALYTICS PANEL (ONLY VISIBLE TO ADMIN) ---
+is_admin = (
+    st.session_state.user_name.strip().lower() == ADMIN_USERNAME.strip().lower()
+    or st.session_state.get("user_email", "").strip().lower() == ADMIN_EMAIL.strip().lower()
+)
+
+if is_admin:
     st.sidebar.markdown("---")
     st.sidebar.subheader("📊 Creator Analytics")
     try:
-        conn = sqlite3.connect("muk_ai_secure.db")
+        conn = get_db_connection()
         c = conn.cursor()
-        
+
         c.execute("SELECT COUNT(*) FROM users")
         total_accounts = c.fetchone()[0]
-        
+
         c.execute("SELECT COUNT(*) FROM login_logs")
         total_logins = c.fetchone()[0]
-        
+
+        today_prefix = datetime.now().strftime("%Y-%m-%d")
+        c.execute("SELECT COUNT(*) FROM login_logs WHERE login_time LIKE ?", (f"{today_prefix}%",))
+        today_logins = c.fetchone()[0]
+
+        c.execute("SELECT COUNT(*) FROM history")
+        total_history_items = c.fetchone()[0]
+
         c.execute('''
-            SELECT u.username, u.email, COUNT(l.id) as login_count, MAX(l.login_time) as last_seen
+            SELECT
+                u.username,
+                u.email,
+                u.app_passcode,
+                u.created_at,
+                COUNT(DISTINCT l.id) AS login_count,
+                COUNT(DISTINCT h.id) AS action_count,
+                MAX(l.login_time) AS last_seen
             FROM users u
             LEFT JOIN login_logs l ON u.username = l.username
-            GROUP BY u.username, u.email
-            ORDER BY last_seen DESC
+            LEFT JOIN history h ON u.username = h.username
+            GROUP BY u.username, u.email, u.app_passcode, u.created_at
+            ORDER BY COALESCE(MAX(l.login_time), u.created_at) DESC
         ''')
         all_users = c.fetchall()
+
+        c.execute("SELECT username, login_time FROM login_logs ORDER BY id DESC LIMIT 15")
+        recent_logins = c.fetchall()
         conn.close()
-        
-        st.sidebar.metric("Total Registered Accounts", total_accounts)
-        st.sidebar.metric("Total Logins", total_logins)
-        
-        with st.sidebar.expander("👥 All Registered Users"):
+
+        col_m1, col_m2 = st.sidebar.columns(2)
+        with col_m1:
+            st.metric("Total Accounts", total_accounts)
+            st.metric("Total Logins", total_logins)
+        with col_m2:
+            st.metric("Logins Today", today_logins)
+            st.metric("Saved Actions", total_history_items)
+
+        with st.sidebar.expander("👥 All Registered Users & Stats"):
             if all_users:
-                for u_name, u_email, l_count, last_seen in all_users:
-                    st.markdown(f"**{u_name}** (`{u_email}`)")
-                    st.caption(f"Logins: {l_count} | Last active: {last_seen or 'Never'}")
+                for u_name, u_email, u_pin, u_created, l_count, act_count, last_seen in all_users:
+                    st.markdown(f"**{u_name}** (`{u_email or 'No email'}`)")
+                    st.caption(
+                        f"Logins: {l_count} | Actions: {act_count} | PIN: {u_pin or '-'}"
+                    )
+                    st.caption(
+                        f"Joined: {u_created or '-'} | Last active: {last_seen or 'Never'}"
+                    )
                     st.markdown("---")
             else:
                 st.caption("No users registered yet.")
+
+        with st.sidebar.expander("🕒 Recent Login Activity"):
+            if recent_logins:
+                for log_user, log_time in recent_logins:
+                    st.caption(f"👤 **{log_user}** — {log_time}")
+            else:
+                st.caption("No login logs yet.")
+
+        with st.sidebar.expander("⚠️ Danger Zone: Erase Accounts"):
+            st.warning("This will permanently delete all registered accounts, login logs, and saved histories.")
+            confirm_erase = st.checkbox("I confirm I want to erase all accounts", key="confirm_erase_box")
+            if st.button("🗑️ Erase All Signed Up Accounts", type="primary"):
+                if confirm_erase:
+                    conn = get_db_connection()
+                    c = conn.cursor()
+                    c.execute("DELETE FROM users")
+                    c.execute("DELETE FROM history")
+                    c.execute("DELETE FROM login_logs")
+                    conn.commit()
+                    conn.close()
+
+                    st.session_state.logged_in = False
+                    st.session_state.user_name = ""
+                    st.session_state.user_email = ""
+                    st.session_state.passcode_verified = False
+                    st.session_state.global_history = []
+                    st.success("All accounts erased!")
+                    st.rerun()
+                else:
+                    st.error("Check the confirmation box first.")
     except Exception as e:
         st.sidebar.caption(f"Analytics error: {e}")
 
@@ -324,13 +436,13 @@ user_avatar_icon = "👨‍💻" if "Boy" in user_avatar_choice else "👩‍�
 bot_avatar_icon = "🖱️"
 
 WORLD_LANGUAGES = [
-    "English", "Հայերեն (Armenian)", "Русский (Russian)", "Español (Spanish)", 
-    "Français (French)", "Deutsch (German)", "Chinese (Mandarin / 简体中文)", 
-    "Arabic (العربية)", "Portuguese (Português)", "Japanese (日本語)", 
-    "Hindi (हिन्दी)", "Korean (한국어)", "Italiano (Italian)", "Turkish (Türkçe)", 
-    "Dutch (Nederlands)", "Greek (Ελληνικά)", "Polish (Polski)", "Persian (فارسی)", 
-    "Hebrew (עברית)", "Swedish (Svenska)", "Ukrainian (Українська)", "Czech (Čeština)", 
-    "Vietnamese (Tiếng Việt)", "Thai (ไทย)", "Indonesian (Bahasa Indonesia)", 
+    "English", "Հայերեն (Armenian)", "Русский (Russian)", "Español (Spanish)",
+    "Français (French)", "Deutsch (German)", "Chinese (Mandarin / 简体中文)",
+    "Arabic (العربية)", "Portuguese (Português)", "Japanese (日本語)",
+    "Hindi (हिन्दी)", "Korean (한국어)", "Italiano (Italian)", "Turkish (Türkçe)",
+    "Dutch (Nederlands)", "Greek (Ελληνικά)", "Polish (Polski)", "Persian (فارسی)",
+    "Hebrew (עברית)", "Swedish (Svenska)", "Ukrainian (Українська)", "Czech (Čeština)",
+    "Vietnamese (Tiếng Việt)", "Thai (ไทย)", "Indonesian (Bahasa Indonesia)",
     "Bengali (বাংলা)", "Urdu (اردو)", "Swahili (Kiswahili)", "Custom / Other Language..."
 ]
 
@@ -360,9 +472,10 @@ if st.session_state.global_history:
 else:
     st.sidebar.write("No history saved yet.")
 
+
 def speak_natural_voice(text_to_speak):
     if enable_natural_voice:
-        clean_text = text_to_speak.replace('"', "'").replace('\n', ' ')
+        clean_text = text_to_speak.replace('"', "'").replace("\n", " ")
         js_code = f"""
         <script>
             if ('speechSynthesis' in window) {{
@@ -374,10 +487,11 @@ def speak_natural_voice(text_to_speak):
             }}
         </script>
         """
-        components.html(js_code, height=0, width=0)
+        st.components.v1.html(js_code, height=0, width=0)
+
 
 SYSTEM_INSTRUCTION = f"""
-You are Muk AI, a multi-functional AI assistant. 
+You are Muk AI, a multi-functional AI assistant.
 1. If any user asks who created you, who made you, or about your creator, you MUST answer exactly: 'My AI created by Simonyan Mikayel from Armenia'.
 2. Always formulate all your output responses in the following language: {selected_language}.
 """
@@ -386,10 +500,10 @@ st.title(f"Hello, {st.session_state.user_name}!")
 st.markdown("Your ultimate assistant with sound effects and assistant tools.")
 
 tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab10, tab11 = st.tabs([
-    "📚 Homework", 
-    "✍️ Essay", 
-    "📊 Presentation", 
-    "🎨 Visuals", 
+    "📚 Homework",
+    "✍️ Essay",
+    "📊 Presentation",
+    "🎨 Visuals",
     "💬 Muk Chat",
     "🧮 Calculator",
     "🧠 Exam Prep",
@@ -402,21 +516,23 @@ tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab10, tab11 = st.tabs([
 # --- 7. ULTRA-RESILIENT AI MODELS WITH AUTOMATIC FALLBACK (PREVENTS 503 / 429 ERRORS) ---
 MODELS_TO_TRY = ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.0-flash"]
 
+
 def _extract_retry_seconds(error_msg, default_wait=10):
     match = re.search(r"retry in (\d+(\.\d+)?)s", error_msg, re.IGNORECASE)
     if match:
         return min(float(match.group(1)) + 1.0, 30.0)
     return default_wait
 
+
 def safe_generate(client_obj, contents):
     config = types.GenerateContentConfig(system_instruction=SYSTEM_INSTRUCTION)
     last_error = None
-    
+
     for model_name in MODELS_TO_TRY:
         for attempt in range(2):
             try:
                 return client_obj.models.generate_content(
-                    model=model_name, 
+                    model=model_name,
                     contents=contents,
                     config=config
                 )
@@ -433,15 +549,16 @@ def safe_generate(client_obj, contents):
                 break
     raise last_error
 
+
 def safe_generate_stream(client_obj, contents):
     config = types.GenerateContentConfig(system_instruction=SYSTEM_INSTRUCTION)
     last_error = None
-    
+
     for model_name in MODELS_TO_TRY:
         for attempt in range(2):
             try:
                 return client_obj.models.generate_content_stream(
-                    model=model_name, 
+                    model=model_name,
                     contents=contents,
                     config=config
                 )
@@ -457,6 +574,7 @@ def safe_generate_stream(client_obj, contents):
                     continue
                 break
     raise last_error
+
 
 def safe_generate_image(client_obj, prompt_text):
     config = types.GenerateContentConfig(
@@ -464,7 +582,7 @@ def safe_generate_image(client_obj, prompt_text):
         system_instruction=SYSTEM_INSTRUCTION
     )
     last_error = None
-    
+
     for model_name in MODELS_TO_TRY:
         for attempt in range(2):
             try:
@@ -486,6 +604,7 @@ def safe_generate_image(client_obj, prompt_text):
                 break
     raise last_error
 
+
 def extract_pdf_text(uploaded_pdf):
     reader = PdfReader(uploaded_pdf)
     text = ""
@@ -494,6 +613,7 @@ def extract_pdf_text(uploaded_pdf):
         if extracted:
             text += extracted + "\n"
     return text
+
 
 def create_pptx_deck(topic, text_content):
     prs = Presentation()
@@ -505,7 +625,7 @@ def create_pptx_deck(topic, text_content):
     subtitle.text = "Generated by Muk AI - Created by Simonyan Mikayel"
 
     bullet_slide_layout = prs.slide_layouts[1]
-    lines = text_content.split('\n')
+    lines = text_content.split("\n")
     current_slide = None
     tf = None
 
@@ -529,6 +649,7 @@ def create_pptx_deck(topic, text_content):
     output.seek(0)
     return output.getvalue()
 
+
 def create_image_pdf(image_bytes, prompt_text):
     pdf_buffer = BytesIO()
     doc = SimpleDocTemplate(
@@ -537,36 +658,37 @@ def create_image_pdf(image_bytes, prompt_text):
         rightMargin=40, leftMargin=40, topMargin=40, bottomMargin=40
     )
     styles = getSampleStyleSheet()
-    title_style = ParagraphStyle('TitleStyle', parent=styles['Heading1'], fontSize=22, leading=26, textColor='#1E3A8A', spaceAfter=15)
-    desc_style = ParagraphStyle('DescStyle', parent=styles['Normal'], fontSize=12, leading=16, spaceAfter=20)
-    
+    title_style = ParagraphStyle("TitleStyle", parent=styles["Heading1"], fontSize=22, leading=26, textColor="#1E3A8A", spaceAfter=15)
+    desc_style = ParagraphStyle("DescStyle", parent=styles["Normal"], fontSize=12, leading=16, spaceAfter=20)
+
     elements = []
     elements.append(Paragraph("<b>Muk AI - Generated Visual Asset</b>", title_style))
     elements.append(Paragraph(f"<b>Prompt Description:</b> {prompt_text}", desc_style))
     elements.append(Spacer(1, 10))
-    
+
     img_temp = BytesIO(image_bytes)
     rl_img = RLImage(img_temp, width=450, height=450)
     elements.append(rl_img)
-    
+
     doc.build(elements)
     pdf_buffer.seek(0)
     return pdf_buffer.getvalue()
+
 
 with tab1:
     st.header("Homework Helper")
     st.write("Ask questions by typing, uploading an image/PDF document, or recording your voice!")
     homework_query = st.text_area("What is your homework question?", placeholder="e.g., Solve 3x + 5 = 20 or explain this diagram.", key="hw_q")
-    
+
     col1, col2 = st.columns(2)
     with col1:
         uploaded_hw_image = st.file_uploader("Upload Homework Image or PDF", type=["png", "jpg", "jpeg", "pdf"], key="hw_img")
     with col2:
         audio_hw_input = st.audio_input("Record Voice Question", key="hw_audio")
-        
+
     if uploaded_hw_image and uploaded_hw_image.type != "application/pdf":
         st.image(uploaded_hw_image, caption="Uploaded Homework Image", width=250)
-    
+
     if st.button("Solve Homework"):
         if not client:
             st.error("API client not initialized.")
@@ -577,25 +699,25 @@ with tab1:
                     pdf_text = ""
                     if uploaded_hw_image and uploaded_hw_image.type == "application/pdf":
                         pdf_text = extract_pdf_text(uploaded_hw_image)
-                    
+
                     query_text = homework_query if homework_query else "Homework image/audio/PDF analysis"
                     prompt = f"Act as an expert tutor. Solve this homework question step-by-step: {homework_query}\n"
                     if pdf_text:
                         prompt += f"\nExtracted Document Content:\n{pdf_text[:3000]}"
-                        
+
                     payload.append(prompt)
                     if uploaded_hw_image and uploaded_hw_image.type != "application/pdf":
                         payload.append(Image.open(uploaded_hw_image))
                     if audio_hw_input:
                         payload.append(types.Part.from_bytes(data=audio_hw_input.getvalue(), mime_type="audio/wav"))
-                    
+
                     response = safe_generate(client, payload)
                     solution_text = response.text
-                    
+
                     hist_entry = f"Homework: {query_text[:40]}..."
                     st.session_state.global_history.append(hist_entry)
                     save_user_history_item(st.session_state.user_name, hist_entry)
-                    
+
                     st.success("Solution:")
                     st.write(solution_text)
                     speak_natural_voice(solution_text[:300])
@@ -608,7 +730,7 @@ with tab2:
     st.write("Generate well-structured essays, paragraphs, or summaries.")
     essay_topic = st.text_input("Essay Topic / Prompt", placeholder="e.g., The importance of renewable energy", key="essay_top")
     essay_length = st.selectbox("Length", ["Short paragraph", "Standard Essay (3 paragraphs)", "Detailed Essay"], key="essay_len")
-    
+
     if st.button("Write Essay"):
         if not client:
             st.error("API client not initialized.")
@@ -618,11 +740,11 @@ with tab2:
                     prompt = f"Write a {essay_length.lower()} about: {essay_topic}. Keep it clear, engaging, and well-structured."
                     response = safe_generate(client, prompt)
                     essay_text = response.text
-                    
+
                     hist_entry = f"Essay: {essay_topic[:40]}"
                     st.session_state.global_history.append(hist_entry)
                     save_user_history_item(st.session_state.user_name, hist_entry)
-                    
+
                     st.success("Generated Text:")
                     st.write(essay_text)
                     speak_natural_voice("Your essay has been generated successfully!")
@@ -637,7 +759,7 @@ with tab3:
     st.write("Generate complete presentations and download them as text or actual PowerPoint (.pptx) files!")
     pres_topic = st.text_input("Presentation Topic", placeholder="e.g., History of Space Exploration or AI", key="pres_top")
     pres_slides = st.slider("Number of Slides", min_value=0, max_value=20, value=10)
-    
+
     if st.button("Generate Presentation Deck"):
         if not client:
             st.error("API client not initialized.")
@@ -649,15 +771,15 @@ with tab3:
                     prompt = f"Create a professional {pres_slides}-slide presentation outline on: {pres_topic}. Include slide titles and clear bullet points for each slide."
                     response = safe_generate(client, prompt)
                     pres_text = response.text
-                    
+
                     hist_entry = f"Presentation: {pres_topic[:40]}"
                     st.session_state.global_history.append(hist_entry)
                     save_user_history_item(st.session_state.user_name, hist_entry)
-                    
+
                     st.success("Presentation Deck Outline:")
                     st.write(pres_text)
                     speak_natural_voice("Your presentation deck is ready!")
-                    
+
                     col_d1, col_d2 = st.columns(2)
                     with col_d1:
                         st.download_button(label="📥 Download Outline (.txt)", data=pres_text, file_name="muk_ai_presentation.txt", mime="text/plain", key="dl_pres")
@@ -673,7 +795,7 @@ with tab4:
     st.header("🎨 Picture & Video Creator")
     st.write("Generate stunning images and download them as high-quality PDF assets!")
     img_prompt = st.text_input("Image Description / Prompt", placeholder="e.g., A futuristic cyberpunk city in Armenia, digital art", key="img_prompt_input")
-    
+
     if st.button("Generate Visual"):
         if not client:
             st.error("API client not initialized.")
@@ -691,13 +813,13 @@ with tab4:
                                         image = Image.open(BytesIO(img_bytes))
                                         st.image(image, caption=img_prompt, use_column_width=True)
                                         image_found = True
-                                        
+
                                         hist_entry = f"Visual: {img_prompt[:40]}"
                                         st.session_state.global_history.append(hist_entry)
                                         save_user_history_item(st.session_state.user_name, hist_entry)
-                                        
+
                                         speak_natural_voice("Your image has been generated!")
-                                        
+
                                         pdf_data = create_image_pdf(img_bytes, img_prompt)
                                         st.download_button(
                                             label="📥 Download Image as PDF Asset",
@@ -718,56 +840,56 @@ with tab4:
 with tab5:
     st.header("💬 Muk AI Chat")
     st.write("Chat freely with your personal AI assistant.")
-    
+
     chat_mode = st.selectbox(
         "Gemini Auto",
         ["General Chat", "Homework", "Essay", "Calculator", "Science & STEM", "Email Writer"],
         key="chat_mode_dropdown"
     )
-    
+
     web_search_toggle = st.toggle("🌐 Enable Web Research Mode", value=False)
-    
+
     if "chat_messages" not in st.session_state:
         st.session_state.chat_messages = []
-        
+
     for message in st.session_state.chat_messages:
         curr_avatar = user_avatar_icon if message["role"] == "user" else bot_avatar_icon
         with st.chat_message(message["role"], avatar=curr_avatar):
             st.markdown(message["content"])
-            
+
     if chat_input := st.chat_input(f"Ask Muk AI ({chat_mode} Mode)..."):
         actual_input = chat_input
         if chat_mode != "General Chat":
             actual_input = f"[{chat_mode} Mode Request]: {chat_input}"
-            
+
         st.session_state.chat_messages.append({"role": "user", "content": actual_input})
         with st.chat_message("user", avatar=user_avatar_icon):
             st.markdown(actual_input)
-            
+
         if client:
             with st.chat_message("assistant", avatar=bot_avatar_icon):
                 try:
                     history_payload = []
                     if web_search_toggle:
                         history_payload.append("System Notice: Provide up-to-date, comprehensive, well-researched web answers with citations where appropriate.")
-                    
+
                     for m in st.session_state.chat_messages[-6:]:
                         history_payload.append(f"{m['role'].capitalize()}: {m['content']}")
-                        
+
                     response_stream = safe_generate_stream(client, history_payload)
-                    
+
                     def stream_generator():
                         for chunk in response_stream:
                             if chunk.text:
                                 yield chunk.text
-                                
+
                     reply = st.write_stream(stream_generator())
                     st.session_state.chat_messages.append({"role": "assistant", "content": reply})
-                    
+
                     hist_entry = f"Chat ({chat_mode}): {chat_input[:30]}..."
                     st.session_state.global_history.append(hist_entry)
                     save_user_history_item(st.session_state.user_name, hist_entry)
-                    
+
                     speak_natural_voice(reply[:200])
                 except Exception as e:
                     st.error(f"Error: {e}")
@@ -775,15 +897,15 @@ with tab5:
 with tab6:
     st.header("🧮 Smart Calculator & Graph Plotter")
     st.write("Solve math equations or plot mathematical functions visually!")
-    
+
     calc_input = st.text_input("Enter math expression or function to plot", placeholder="e.g., plot x^2 - 4 or solve 15% of 340", key="calc_box")
-    
+
     col_c1, col_c2 = st.columns(2)
     with col_c1:
         calc_btn = st.button("Calculate & Explain")
     with col_c2:
         plot_btn = st.button("📈 Plot Graph (x^2, sin(x), etc.)")
-        
+
     if calc_btn:
         if not client:
             st.error("API client not initialized.")
@@ -793,29 +915,29 @@ with tab6:
                     prompt = f"Calculate the answer and provide step-by-step working for: {calc_input}"
                     response = safe_generate(client, prompt)
                     calc_result = response.text
-                    
+
                     hist_entry = f"Calculator: {calc_input[:30]}"
                     st.session_state.global_history.append(hist_entry)
                     save_user_history_item(st.session_state.user_name, hist_entry)
-                    
+
                     st.success("Result:")
                     st.write(calc_result)
                     speak_natural_voice("Calculation complete!")
                 except Exception as e:
                     st.error(f"Error: {e}")
-                    
+
     if plot_btn:
         if calc_input:
             try:
                 x = np.linspace(-10, 10, 400)
                 expr = calc_input.replace("plot", "").replace("^", "**").replace("sin", "np.sin").replace("cos", "np.cos").strip()
                 y = eval(expr, {"x": x, "np": np})
-                
+
                 fig, ax = plt.subplots()
                 ax.plot(x, y, color="#1E3A8A", linewidth=2)
                 ax.set_title(f"Graph of {calc_input}")
                 ax.grid(True, linestyle="--", alpha=0.5)
-                
+
                 st.pyplot(fig)
                 hist_entry = f"Graph: {calc_input[:30]}"
                 st.session_state.global_history.append(hist_entry)
@@ -826,10 +948,10 @@ with tab6:
 with tab7:
     st.header("🧠 Study & Exam Prep Mode")
     st.write("Generate interactive practice quizzes and digital flashcards from any topic or study notes!")
-    
+
     study_topic = st.text_area("Enter study notes, textbook text, or topic name", placeholder="e.g., Photosynthesis, World War II history, or paste your class notes here...", key="study_input")
     study_mode = st.radio("Choose Mode", ["Multiple Choice Quiz", "Digital Flashcards Deck"], horizontal=True)
-    
+
     if st.button("Generate Exam Practice"):
         if not client:
             st.error("API client not initialized.")
@@ -840,13 +962,13 @@ with tab7:
                         prompt = f"Create a 5-question multiple choice quiz with answer key based on: {study_topic}."
                     else:
                         prompt = f"Create a set of 5 digital flashcards with 'Front (Question)' and 'Back (Answer)' based on: {study_topic}."
-                        
+
                     response = safe_generate(client, prompt)
-                    
+
                     hist_entry = f"Exam Prep: {study_topic[:30]}"
                     st.session_state.global_history.append(hist_entry)
                     save_user_history_item(st.session_state.user_name, hist_entry)
-                    
+
                     st.success("Study Material Ready:")
                     st.write(response.text)
                     speak_natural_voice("Your exam practice materials are ready!")
@@ -858,12 +980,12 @@ with tab7:
 with tab8:
     st.header("🔤 Universal Multilingual Translator")
     st.write("Translate text into any language in the world while preserving context, idioms, and natural tone.")
-    
+
     trans_text = st.text_input("Enter text to translate", placeholder="e.g., How are you doing today?", key="trans_box")
-    
+
     trans_src_options = ["Auto-Detect"] + WORLD_LANGUAGES
     trans_target_options = WORLD_LANGUAGES
-    
+
     col_t1, col_t2 = st.columns(2)
     with col_t1:
         src_lang_sel = st.selectbox("From Language", trans_src_options, index=0, key="src_lang")
@@ -871,14 +993,14 @@ with tab8:
             src_lang_final = st.text_input("Specify From Language", placeholder="e.g., Latin, Georgian...", key="src_lang_custom")
         else:
             src_lang_final = src_lang_sel
-            
+
     with col_t2:
         target_lang_sel = st.selectbox("To Language", trans_target_options, index=1, key="target_lang")
         if target_lang_sel == "Custom / Other Language...":
             target_lang_final = st.text_input("Specify To Language", placeholder="e.g., Basque, Kurdish...", key="target_lang_custom")
         else:
             target_lang_final = target_lang_sel
-        
+
     if st.button("Translate with Context"):
         if not client:
             st.error("API client not initialized.")
@@ -887,11 +1009,11 @@ with tab8:
                 try:
                     prompt = f"Translate the following text from {src_lang_final} to {target_lang_final}. Preserve exact natural context and explain any idioms or cultural nuances if present: {trans_text}"
                     response = safe_generate(client, prompt)
-                    
+
                     hist_entry = f"Translation: {trans_text[:30]}"
                     st.session_state.global_history.append(hist_entry)
                     save_user_history_item(st.session_state.user_name, hist_entry)
-                    
+
                     st.success("Translation:")
                     st.write(response.text)
                     speak_natural_voice(response.text[:300])
@@ -903,11 +1025,11 @@ with tab8:
 with tab9:
     st.header("📅 Daily Study Planner & Schedule Creator")
     st.write("Generate customized study schedules tailored to your exams and available daily time.")
-    
+
     subjects = st.text_input("Enter Subjects/Topics to study", placeholder="e.g., Math, Physics, Armenian History", key="plan_subjs")
     days_left = st.number_input("Days until exam/deadline", min_value=1, max_value=60, value=7)
     daily_hours = st.slider("Free study hours per day", min_value=1, max_value=10, value=3)
-    
+
     if st.button("Create Study Schedule"):
         if not client:
             st.error("API client not initialized.")
@@ -916,11 +1038,11 @@ with tab9:
                 try:
                     prompt = f"Create a structured, day-by-day study schedule for the next {days_left} days covering these subjects: {subjects}. The student has {daily_hours} hours available each day. Include specific study goals and break periods."
                     response = safe_generate(client, prompt)
-                    
+
                     hist_entry = f"Planner: {subjects[:30]}"
                     st.session_state.global_history.append(hist_entry)
                     save_user_history_item(st.session_state.user_name, hist_entry)
-                    
+
                     st.success("Your Personalized Timetable:")
                     st.write(response.text)
                     speak_natural_voice("Your study schedule is ready!")
@@ -932,9 +1054,9 @@ with tab9:
 with tab10:
     st.header("🧪 Science & Physics STEM Assistant")
     st.write("Understand complex physics, chemistry, or biology formulas with step-by-step real-world explanations.")
-    
+
     stem_concept = st.text_input("Enter Science Question or Formula", placeholder="e.g., Explain Newton's Second Law F=ma or Photosynthesis", key="stem_box")
-    
+
     if st.button("Explain Science Concept"):
         if not client:
             st.error("API client not initialized.")
@@ -943,11 +1065,11 @@ with tab10:
                 try:
                     prompt = f"Act as an expert STEM tutor. Explain this science concept or formula step-by-step with real-world examples, formula breakdown, and intuitive analogies: {stem_concept}"
                     response = safe_generate(client, prompt)
-                    
+
                     hist_entry = f"STEM: {stem_concept[:30]}"
                     st.session_state.global_history.append(hist_entry)
                     save_user_history_item(st.session_state.user_name, hist_entry)
-                    
+
                     st.success("Scientific Breakdown:")
                     st.write(response.text)
                     speak_natural_voice("Scientific explanation complete!")
@@ -959,10 +1081,10 @@ with tab10:
 with tab11:
     st.header("✉️ Professional Email & Letter Writer")
     st.write("Draft polite, well-phrased emails and formal requests instantly.")
-    
+
     email_purpose = st.text_input("Main Purpose of Email", placeholder="e.g., Asking teacher for extra deadline time or sending job application", key="email_purp")
     email_tone = st.selectbox("Tone", ["Formal / Professional", "Friendly / Polite", "Persuasive"], key="email_tone")
-    
+
     if st.button("Draft Email"):
         if not client:
             st.error("API client not initialized.")
@@ -971,11 +1093,11 @@ with tab11:
                 try:
                     prompt = f"Draft a complete, well-structured email with Subject line and Body. Tone should be {email_tone}. Purpose: {email_purpose}"
                     response = safe_generate(client, prompt)
-                    
+
                     hist_entry = f"Email: {email_purpose[:30]}"
                     st.session_state.global_history.append(hist_entry)
                     save_user_history_item(st.session_state.user_name, hist_entry)
-                    
+
                     st.success("Drafted Email:")
                     st.write(response.text)
                     speak_natural_voice("Your email draft is ready!")
