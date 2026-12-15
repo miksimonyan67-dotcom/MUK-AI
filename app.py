@@ -20,9 +20,11 @@ from pptx import Presentation
 import matplotlib.pyplot as plt
 import numpy as np
 
-# Admin credentials for full Creator Analytics access
+# Permanent Creator / Admin Credentials (Auto-restored if Render resets the server)
 ADMIN_USERNAME = "Mikayel"
 ADMIN_EMAIL = "mukai.support@gmail.com"
+ADMIN_PASSWORD = "Muk_AI6789"
+ADMIN_PIN = "5484"
 
 st.set_page_config(
     page_title="Muk AI - Ultimate AI Assistant by Simonyan Mikayel",
@@ -36,7 +38,7 @@ def get_db_connection():
     return sqlite3.connect("muk_ai_secure.db", check_same_thread=False)
 
 
-# --- 1. DATABASE SETUP (USERS, PERSISTENT HISTORY & LOGIN ANALYTICS) ---
+# --- 1. DATABASE SETUP & AUTO-ADMIN PROTECTION ---
 def init_db():
     conn = get_db_connection()
     c = conn.cursor()
@@ -49,9 +51,12 @@ def init_db():
             created_at TEXT
         )
     ''')
-    # Safely add created_at column if upgrading from an older table
     c.execute("PRAGMA table_info(users)")
     user_cols = [col[1] for col in c.fetchall()]
+    if "email" not in user_cols:
+        c.execute("ALTER TABLE users ADD COLUMN email TEXT")
+    if "app_passcode" not in user_cols:
+        c.execute("ALTER TABLE users ADD COLUMN app_passcode TEXT")
     if "created_at" not in user_cols:
         c.execute("ALTER TABLE users ADD COLUMN created_at TEXT")
 
@@ -75,6 +80,18 @@ def init_db():
             login_time TEXT
         )
     ''')
+
+    # Auto-create or sync the permanent Admin account so Render resets never lock you out
+    c.execute("SELECT username FROM users WHERE LOWER(username)=LOWER(?)", (ADMIN_USERNAME,))
+    if not c.fetchone():
+        salt = bcrypt.gensalt()
+        admin_hash = bcrypt.hashpw(ADMIN_PASSWORD.encode("utf-8"), salt)
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        c.execute(
+            "INSERT INTO users (username, email, password_hash, app_passcode, created_at) VALUES (?, ?, ?, ?, ?)",
+            (ADMIN_USERNAME, ADMIN_EMAIL.lower(), admin_hash, ADMIN_PIN, now),
+        )
+
     conn.commit()
     conn.close()
 
@@ -97,20 +114,42 @@ def create_user(username, email, password, passcode):
 
     clean_user = username.strip()
     clean_email = email.strip().lower()
+    clean_pass = password.strip()
     clean_passcode = passcode.strip()
 
+    # Check if username is already used
     c.execute("SELECT username FROM users WHERE LOWER(username)=LOWER(?)", (clean_user,))
     if c.fetchone():
         conn.close()
-        return False, "This username is already used. Please choose another."
+        return False, "This username is already used. Please write another."
 
+    # Check if email is already used
     c.execute("SELECT email FROM users WHERE LOWER(email)=?", (clean_email,))
     if c.fetchone():
         conn.close()
-        return False, "This email is already used. Please use another."
+        return False, "This email is already used. Please write another."
+
+    # Check if PIN / passcode is already used
+    c.execute("SELECT app_passcode FROM users WHERE app_passcode=?", (clean_passcode,))
+    if c.fetchone():
+        conn.close()
+        return False, "This PIN is already used. Please write another."
+
+    # Check if password is already used
+    c.execute("SELECT password_hash FROM users")
+    for (existing_hash,) in c.fetchall():
+        if existing_hash:
+            if isinstance(existing_hash, str):
+                existing_hash = existing_hash.encode("utf-8")
+            try:
+                if bcrypt.checkpw(clean_pass.encode("utf-8"), existing_hash):
+                    conn.close()
+                    return False, "This password is already used. Please write another."
+            except Exception:
+                pass
 
     salt = bcrypt.gensalt()
-    pw_hash = bcrypt.hashpw(password.encode("utf-8"), salt)
+    pw_hash = bcrypt.hashpw(clean_pass.encode("utf-8"), salt)
     created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     try:
         c.execute(
@@ -129,6 +168,8 @@ def verify_user(username_or_email, password):
     conn = get_db_connection()
     c = conn.cursor()
     ident = username_or_email.strip()
+    clean_pass = password.strip()
+
     c.execute(
         "SELECT username, password_hash, app_passcode, email FROM users WHERE LOWER(username)=LOWER(?) OR LOWER(email)=LOWER(?)",
         (ident, ident),
@@ -136,8 +177,15 @@ def verify_user(username_or_email, password):
     user = c.fetchone()
     conn.close()
 
-    if user and bcrypt.checkpw(password.encode("utf-8"), user[1]):
-        return True, user[0], user[2], user[3]
+    if user and user[1]:
+        stored_hash = user[1]
+        if isinstance(stored_hash, str):
+            stored_hash = stored_hash.encode("utf-8")
+        try:
+            if bcrypt.checkpw(clean_pass.encode("utf-8"), stored_hash):
+                return True, user[0], user[2], user[3]
+        except Exception:
+            pass
     return False, None, None, None
 
 
@@ -405,24 +453,20 @@ if is_admin:
                 st.caption("No login logs yet.")
 
         with st.sidebar.expander("⚠️ Danger Zone: Erase Accounts"):
-            st.warning("This will permanently delete all registered accounts, login logs, and saved histories.")
+            st.warning("This will permanently delete all non-admin accounts, login logs, and saved histories.")
             confirm_erase = st.checkbox("I confirm I want to erase all accounts", key="confirm_erase_box")
             if st.button("🗑️ Erase All Signed Up Accounts", type="primary"):
                 if confirm_erase:
                     conn = get_db_connection()
                     c = conn.cursor()
-                    c.execute("DELETE FROM users")
+                    c.execute("DELETE FROM users WHERE LOWER(username) != LOWER(?)", (ADMIN_USERNAME,))
                     c.execute("DELETE FROM history")
                     c.execute("DELETE FROM login_logs")
                     conn.commit()
                     conn.close()
 
-                    st.session_state.logged_in = False
-                    st.session_state.user_name = ""
-                    st.session_state.user_email = ""
-                    st.session_state.passcode_verified = False
                     st.session_state.global_history = []
-                    st.success("All accounts erased!")
+                    st.success("All user accounts erased! Your Admin account was preserved.")
                     st.rerun()
                 else:
                     st.error("Check the confirmation box first.")
