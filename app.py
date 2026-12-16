@@ -81,7 +81,7 @@ def init_db():
         )
     ''')
 
-    # Auto-create or sync the permanent Admin account so Render resets never lock you out
+    # Auto-create the permanent Admin account so Render resets never lock you out
     c.execute("SELECT username FROM users WHERE LOWER(username)=LOWER(?)", (ADMIN_USERNAME,))
     if not c.fetchone():
         salt = bcrypt.gensalt()
@@ -117,25 +117,21 @@ def create_user(username, email, password, passcode):
     clean_pass = password.strip()
     clean_passcode = passcode.strip()
 
-    # Check if username is already used
     c.execute("SELECT username FROM users WHERE LOWER(username)=LOWER(?)", (clean_user,))
     if c.fetchone():
         conn.close()
         return False, "This username is already used. Please write another."
 
-    # Check if email is already used
     c.execute("SELECT email FROM users WHERE LOWER(email)=?", (clean_email,))
     if c.fetchone():
         conn.close()
         return False, "This email is already used. Please write another."
 
-    # Check if PIN / passcode is already used
     c.execute("SELECT app_passcode FROM users WHERE app_passcode=?", (clean_passcode,))
     if c.fetchone():
         conn.close()
         return False, "This PIN is already used. Please write another."
 
-    # Check if password is already used
     c.execute("SELECT password_hash FROM users")
     for (existing_hash,) in c.fetchall():
         if existing_hash:
@@ -557,19 +553,52 @@ tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab10, tab11 = st.tabs([
     "✉️ Email Writer"
 ])
 
-# --- 7. ULTRA-RESILIENT AI MODELS WITH AUTOMATIC FALLBACK (PREVENTS 503 / 429 ERRORS) ---
-MODELS_TO_TRY = ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.0-flash"]
+# --- 7. ULTRA-RESILIENT AI MODELS WITH AUTOMATIC FALLBACK & GOOGLE SEARCH GROUNDING ---
+MODELS_TO_TRY = [
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+]
+
+IMAGE_MODELS_TO_TRY = [
+    "gemini-3.1-flash-image",
+    "gemini-nano-banana-3",
+    "gemini-3.1-flash-lite-image",
+]
 
 
-def _extract_retry_seconds(error_msg, default_wait=10):
+def _extract_retry_seconds(error_msg, default_wait=8):
     match = re.search(r"retry in (\d+(\.\d+)?)s", error_msg, re.IGNORECASE)
     if match:
-        return min(float(match.group(1)) + 1.0, 30.0)
+        return min(float(match.group(1)) + 1.0, 25.0)
     return default_wait
 
 
-def safe_generate(client_obj, contents):
-    config = types.GenerateContentConfig(system_instruction=SYSTEM_INSTRUCTION)
+def _is_transient_error(err_str):
+    upper = err_str.upper()
+    return (
+        "503" in upper
+        or "UNAVAILABLE" in upper
+        or "429" in upper
+        or "RESOURCE_EXHAUSTED" in upper
+        or "500" in upper
+        or "INTERNAL" in upper
+    )
+
+
+def _build_config(use_search=False):
+    if use_search:
+        return types.GenerateContentConfig(
+            system_instruction=SYSTEM_INSTRUCTION,
+            tools=[{"google_search": {}}],
+        )
+    return types.GenerateContentConfig(
+        system_instruction=SYSTEM_INSTRUCTION,
+    )
+
+
+def safe_generate(client_obj, contents, use_search=False):
+    config = _build_config(use_search=use_search)
     last_error = None
 
     for model_name in MODELS_TO_TRY:
@@ -578,74 +607,93 @@ def safe_generate(client_obj, contents):
                 return client_obj.models.generate_content(
                     model=model_name,
                     contents=contents,
-                    config=config
+                    config=config,
                 )
             except Exception as e:
                 last_error = e
                 err_str = str(e)
                 if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str.upper():
-                    wait_sec = _extract_retry_seconds(err_str, default_wait=10)
-                    time.sleep(wait_sec)
+                    time.sleep(_extract_retry_seconds(err_str, default_wait=8))
                     continue
-                elif "503" in err_str or "UNAVAILABLE" in err_str.upper():
-                    time.sleep(2)
+                if "503" in err_str or "UNAVAILABLE" in err_str.upper():
+                    time.sleep(2 * (attempt + 1))
                     continue
                 break
+
+    if last_error and _is_transient_error(str(last_error)):
+        raise RuntimeError("Muk AI's servers are experiencing high traffic right now. Please try again in a few seconds.")
     raise last_error
 
 
-def safe_generate_stream(client_obj, contents):
-    config = types.GenerateContentConfig(system_instruction=SYSTEM_INSTRUCTION)
+def safe_generate_stream(client_obj, contents, use_search=False):
+    config = _build_config(use_search=use_search)
     last_error = None
 
     for model_name in MODELS_TO_TRY:
         for attempt in range(2):
             try:
-                return client_obj.models.generate_content_stream(
+                stream = client_obj.models.generate_content_stream(
                     model=model_name,
                     contents=contents,
-                    config=config
+                    config=config,
                 )
+                chunks = []
+                for chunk in stream:
+                    if chunk.text:
+                        chunks.append(chunk)
+                        break
+
+                def _iter_remaining():
+                    for c in chunks:
+                        yield c
+                    for c in stream:
+                        yield c
+
+                return _iter_remaining()
             except Exception as e:
                 last_error = e
                 err_str = str(e)
                 if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str.upper():
-                    wait_sec = _extract_retry_seconds(err_str, default_wait=10)
-                    time.sleep(wait_sec)
+                    time.sleep(_extract_retry_seconds(err_str, default_wait=8))
                     continue
-                elif "503" in err_str or "UNAVAILABLE" in err_str.upper():
-                    time.sleep(2)
+                if "503" in err_str or "UNAVAILABLE" in err_str.upper():
+                    time.sleep(2 * (attempt + 1))
                     continue
                 break
+
+    if last_error and _is_transient_error(str(last_error)):
+        raise RuntimeError("Muk AI's servers are experiencing high traffic right now. Please try again in a few seconds.")
     raise last_error
 
 
 def safe_generate_image(client_obj, prompt_text):
     config = types.GenerateContentConfig(
         response_modalities=["IMAGE", "TEXT"],
-        system_instruction=SYSTEM_INSTRUCTION
+        system_instruction=SYSTEM_INSTRUCTION,
     )
     last_error = None
 
-    for model_name in MODELS_TO_TRY:
+    for model_name in IMAGE_MODELS_TO_TRY:
         for attempt in range(2):
             try:
                 return client_obj.models.generate_content(
                     model=model_name,
                     contents=f"Generate a high quality detailed image based on this description: {prompt_text}",
-                    config=config
+                    config=config,
                 )
             except Exception as e:
                 last_error = e
                 err_str = str(e)
                 if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str.upper():
-                    wait_sec = _extract_retry_seconds(err_str, default_wait=10)
-                    time.sleep(wait_sec)
+                    time.sleep(_extract_retry_seconds(err_str, default_wait=8))
                     continue
-                elif "503" in err_str or "UNAVAILABLE" in err_str.upper():
-                    time.sleep(2)
+                if "503" in err_str or "UNAVAILABLE" in err_str.upper():
+                    time.sleep(2 * (attempt + 1))
                     continue
                 break
+
+    if last_error and _is_transient_error(str(last_error)):
+        raise RuntimeError("Image generation is temporarily busy right now. Please try again shortly.")
     raise last_error
 
 
@@ -914,13 +962,14 @@ with tab5:
             with st.chat_message("assistant", avatar=bot_avatar_icon):
                 try:
                     history_payload = []
-                    if web_search_toggle:
-                        history_payload.append("System Notice: Provide up-to-date, comprehensive, well-researched web answers with citations where appropriate.")
-
                     for m in st.session_state.chat_messages[-6:]:
                         history_payload.append(f"{m['role'].capitalize()}: {m['content']}")
 
-                    response_stream = safe_generate_stream(client, history_payload)
+                    response_stream = safe_generate_stream(
+                        client,
+                        history_payload,
+                        use_search=web_search_toggle,
+                    )
 
                     def stream_generator():
                         for chunk in response_stream:
@@ -1152,3 +1201,4 @@ with tab11:
 
 st.sidebar.markdown("---")
 st.sidebar.markdown("<p style='font-size: 12px; text-align: center;'>My AI created by Simonyan Mikayel from Armenia</p>", unsafe_allow_html=True)
+
